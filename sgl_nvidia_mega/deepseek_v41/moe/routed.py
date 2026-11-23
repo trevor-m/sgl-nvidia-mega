@@ -13,6 +13,7 @@ import logging
 import msgspec
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.runtime import bench
 
 logger = logging.getLogger(__name__)
@@ -264,9 +265,9 @@ def shared_topk_slots(config) -> int:
 
 def gate_applies(mlp: torch.nn.Module) -> bool:
     """The DSV4.1 router gate_topk.cu reproduces bit for bit."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import (
-        warp_bias_layout_ok,
-    )
+    warp_bias_layout_ok = arch.kernel_module(
+        "moe.routed_expert_gemm"
+    ).warp_bias_layout_ok
 
     config = mlp.topk.topk_config
     bias_vl = getattr(mlp.gate, "e_score_correction_bias_vl", None)
@@ -396,12 +397,9 @@ def build_layers(
         Mxfp4FlashinferTrtllmMoEMethod,
     )
 
-    from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import (
-        SERVED_MAX_ROWS,
-        RoutedExpertGemm,
-        gemm2_k128_applies,
-        max_ctas,
-    )
+    kernels = arch.kernel_module("moe.routed_expert_gemm")
+    SERVED_MAX_ROWS = kernels.SERVED_MAX_ROWS
+    RoutedExpertGemm = kernels.RoutedExpertGemm
 
     reason, slots = "", {}
     try:
@@ -415,13 +413,19 @@ def build_layers(
             if mlp.alt_stream is None or mlp.num_fused_shared_experts:
                 continue  # SGLang's dual-stream order does not apply
             weights, clamp, offset, deal_group = layer_weights(experts, method, deal)
-            use_k128 = gemm2_k128 and (
+            # gemm2_k128 is a build option of the sm103 routed GEMM only (its slot
+            # gemm2_k128_3cta is not served on other architectures)
+            k128 = {}
+            if gemm2_k128 and (
                 not widths
                 or any(
-                    gemm2_k128_applies(max_ctas(w, experts.top_k, weights[0].size(0)))
+                    kernels.gemm2_k128_applies(
+                        kernels.max_ctas(w, experts.top_k, weights[0].size(0))
+                    )
                     for w in widths
                 )
-            )
+            ):
+                k128["gemm2_k128"] = True
             gemm = RoutedExpertGemm(
                 *weights,
                 clamp,
@@ -435,7 +439,7 @@ def build_layers(
                 gate_route_quant=gate_route_quant,
                 gemm2_pipe=gemm2_pipe,
                 gemm2_registers=gemm2_registers,
-                gemm2_k128=use_k128,
+                **k128,
             )
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)
@@ -472,10 +476,8 @@ def _bind_router(slots: dict) -> str:
     """Slot gate_route_early on each built layer whose router takes it (one early router
     per gate weight); why some did not ("" when all did). Bitwise either way, so the
     ranks need not agree."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.moe.router_mma import (
-        EarlyRouter,
-        gate_route_release,
-    )
+    EarlyRouter = arch.kernel_module("moe.router_mma").EarlyRouter
+    gate_route_release = arch.kernel_module("moe.router_mma").gate_route_release
 
     skipped = {}
     for i, slot in slots.items():
