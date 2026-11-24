@@ -415,6 +415,11 @@ def _hash_ids(w: int, cols: int, ranges: list) -> torch.Tensor:
     return out
 
 
+# slot engram_split_wkv: the rows' relative L2 error against SGLang's inline GEMM (a
+# split-K sum of the same products rounds to BF16 within about one ULP, 2^-8)
+SPLIT_WKV_TOLERANCE = 1e-2
+
+
 def _quarter_mismatch(prefetch, ids: dict) -> str:
     """ "" when each layer's WKV quarter on this rank is the same columns of SGLang's
     whole GEMM bit for bit at every width, else the first that is not. SGLang's lookup
@@ -435,9 +440,12 @@ def _quarter_mismatch(prefetch, ids: dict) -> str:
     return mismatch
 
 
-def build(model, ctx, group, publish: bool = False):
+def build(model, ctx, group, publish: bool = False, split_wkv: bool = False):
     """The Engram prefetch, or None, and the reason it is off (``publish``: slot
-    engram_publish, the mailbox exchange). Build runs it at every
+    engram_publish, the mailbox exchange; ``split_wkv``: slot engram_split_wkv, each rank
+    takes its WKV column quarter even where FlashInfer runs the quarter's N with another
+    K order than SGLang's whole GEMM, split-K at TP8; the rows are then compared with
+    SGLang's by value, within SPLIT_WKV_TOLERANCE). Build runs it at every
     width it takes, with its buffers poisoned (0xFF: a NaN in BF16), and compares each
     layer's rows with SGLang's inline lookup + WKV bit for bit (which also compiles its
     GEMMs before capture)."""
@@ -488,7 +496,7 @@ def build(model, ctx, group, publish: bool = False):
     # A rank's quarter sums K in SGLang's order only where FlashInfer runs the quarter's
     # N as it runs the whole N (module docstring); where any rank's does not, every
     # rank runs all the columns
-    whole = _any_error(group, _quarter_mismatch(prefetch, ids))
+    whole = "" if split_wkv else _any_error(group, _quarter_mismatch(prefetch, ids))
     if whole:
         try:
             prefetch = EngramPrefetch(engrams, group, first_layer, whole=True)
@@ -518,11 +526,21 @@ def build(model, ctx, group, publish: bool = False):
             # the exchange and the whole columns copy bits: compare them (the
             # all-reduce's sum with zeros turns a -0.0 into +0.0, so its rows compare
             # by value)
-            same = (
-                torch.equal(got.view(torch.int16), want.view(torch.int16))
-                if prefetch.exchange is not None or prefetch.whole
-                else torch.equal(got, want)
-            )
+            if split_wkv:
+                # another K order (split-K): SGLang's rows within rounding
+                err = (
+                    got.float() - want.float()
+                ).norm() / want.float().norm().clamp_min(1e-30)
+                same = (
+                    bool(torch.isfinite(got).all())
+                    and float(err) <= SPLIT_WKV_TOLERANCE
+                )
+            else:
+                same = (
+                    torch.equal(got.view(torch.int16), want.view(torch.int16))
+                    if prefetch.exchange is not None or prefetch.whole
+                    else torch.equal(got, want)
+                )
             if not mismatch and not same:
                 mismatch = f"layer {i} at {w} rows: not SGLang's rows"
     prefetch.kv = None

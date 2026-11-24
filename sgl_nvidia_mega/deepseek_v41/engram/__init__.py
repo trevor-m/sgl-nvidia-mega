@@ -66,7 +66,10 @@ def build(model, ctx, group):
         bound = Bound(None, "stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     else:
         publish = "engram_publish" in runtime.SLOTS
-        bound = Bound(*prefetch.build(model, ctx, group, publish=publish))
+        split_wkv = "engram_split_wkv" in runtime.SLOTS
+        bound = Bound(
+            *prefetch.build(model, ctx, group, publish=publish, split_wkv=split_wkv)
+        )
     if "prologue_fork" in runtime.SLOTS and model.model.engram_hasher is not None:
         stream = bound.prefetch.stream if bound.prefetch else torch.cuda.Stream()
         bound = bound._replace(stream=stream)
