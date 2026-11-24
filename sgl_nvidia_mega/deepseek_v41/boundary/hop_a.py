@@ -79,6 +79,7 @@ def build(
     final_collapse: bool = False,
     tp8_cluster_tuning: bool = False,
     wo_b_split: bool = False,
+    hop_a_start_trigger: bool = False,
 ) -> tuple[Optional[HopA], str]:
     """(the hop, "") or (None, why not). Collective over the TP group: a failure on
     any rank raises on every rank; an unsupported wo_b leaves the hop off. ``hop_b``
@@ -89,7 +90,9 @@ def build(
     ``mbarrier_exchange`` (slot hop_mbar) and ``final_collapse`` (slot
     hop_final_collapse, with ``hop_b``) are AllReduceMHC's, on every mailbox;
     ``wo_b_split`` (slot wo_b_publish_split) repacks every target layer's wo_b for muLLM's
-    split-K publishing projection at 1-8 rows."""
+    split-K publishing projection at 1-8 rows; ``hop_a_start_trigger`` (slot
+    hop_a_start_trigger, sm107 only) launches hop A's consumer's dependents (the router
+    GEMM) at its start, so the router's weight loads overlap the poll."""
     Runner = arch.kernel_module("runner").Runner
     SplitPublisher = arch.kernel_module("runner").SplitPublisher
 
@@ -128,7 +131,8 @@ def build(
             ),
             mbarrier_exchange=mbarrier_exchange,
             final_collapse=hop_b and final_collapse,
-            tp8_cluster_tuning=tp8_cluster_tuning,
+            **({"tp8_cluster_tuning": True} if tp8_cluster_tuning else {}),
+            **({"hop_a_start_trigger": True} if hop_a_start_trigger else {}),
         )
         taken = tuple(runner.precompile_publish(wo_b, list(rows)))
         if wo_b_split and taken:
