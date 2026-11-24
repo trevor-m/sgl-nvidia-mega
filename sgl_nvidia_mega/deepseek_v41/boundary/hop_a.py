@@ -80,6 +80,7 @@ def build(
     tp8_cluster_tuning: bool = False,
     wo_b_split: bool = False,
     hop_a_start_trigger: bool = False,
+    seam: bool = False,
 ) -> tuple[Optional[HopA], str]:
     """(the hop, "") or (None, why not). Collective over the TP group: a failure on
     any rank raises on every rank; an unsupported wo_b leaves the hop off. ``hop_b``
@@ -133,6 +134,8 @@ def build(
             final_collapse=hop_b and final_collapse,
             **({"tp8_cluster_tuning": True} if tp8_cluster_tuning else {}),
             **({"hop_a_start_trigger": True} if hop_a_start_trigger else {}),
+            # slot moe_seam (sm107 only): the seam finalize on each mailbox
+            **({"seam": True} if hop_b and seam else {}),
         )
         taken = tuple(runner.precompile_publish(wo_b, list(rows)))
         if wo_b_split and taken:
