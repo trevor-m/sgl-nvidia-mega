@@ -44,6 +44,7 @@ DEFAULT_ON_SLOTS = (
     "markov_tail",
     "draft_stage0_table",
     "engram_publish",
+    "engram_tail",
     "attn_indexer_logits_q6",
     "gemm2_k128_3cta",
     "gemm2_reg_pool",
@@ -429,6 +430,11 @@ DRAFT_SLOTS = frozenset(
 # rows' all-reduce at the first Engram layer; a later Engram layer's columns start at
 # the layer 4 before it (muLLM's late-layer schedule), off layer 1's path (engram/exchange.py;
 # bitwise: SGLang's whole WKV GEMM bit for bit);
+# engram_tail: with engram_publish, at 1-8 rows of a text-only step an Engram layer's
+# mailbox collect, SGLang's Triton gate and the attention boundary's combine + RMSNorm +
+# MXFP8 quant in one launch, hop B's programmatic dependent that polls the mailbox before
+# its PDL wait (engram/tail.py; bitwise: the Triton kernels' reduction orders, which build
+# checks per width against SGLang's gate and combine);
 # moe_balanced: when every rank holds its MoE-TP slice of all routed experts (SGLang's
 # --ep-num-redundant-experts 384, which the user passes, or SGLang's balanced expert
 # storage), the route record deals
@@ -590,11 +596,18 @@ def row_tile_layers(attention: dict, slots: frozenset) -> frozenset:
 def _engram_built(prefetch) -> str:
     """The summary's note on a built Engram prefetch."""
     whole = getattr(prefetch, "whole_reason", "")
-    return (
+    note = (
         f"built on all WKV columns ({whole}), checked bit for bit"
         if whole
         else ("built, checked bit for bit")
     )
+    tail = getattr(prefetch, "tail", None)
+    if tail is not None:
+        return f"{note}; tail at layers {sorted(tail.layers)}"
+    why = getattr(prefetch, "tail_reason", "")
+    if why and "engram_tail" in SLOTS:
+        return f"{note}; tail off ({why})"
+    return note
 
 
 def slot_reasons() -> list[str]:
@@ -693,6 +706,8 @@ def slot_reasons() -> list[str]:
         ("attn_core_lean_window_split", "attn_core_lean"),
         ("wo_b_publish_split", "hop_a"),
         ("engram_publish", "engram"),
+        ("engram_tail", "engram"),
+        ("engram_tail", "engram_publish"),
         ("engram_split_wkv", "engram"),
         ("moe_balanced", "moe"),
         ("moe_persistent", "moe"),
@@ -815,6 +830,8 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot engram_publish: the prefetch built on the mailbox exchange
         "engram_publish": getattr(bound["engram"].prefetch, "exchange", None)
         is not None,
+        # slot engram_tail: the one-launch tail built and checked on that exchange
+        "engram_tail": getattr(bound["engram"].prefetch, "tail", None) is not None,
         # slot moe_balanced: a layer's pair built to deal the step's experts
         "moe_balanced": any(
             getattr(slot.gemm, "deal_group", -1) >= 0
