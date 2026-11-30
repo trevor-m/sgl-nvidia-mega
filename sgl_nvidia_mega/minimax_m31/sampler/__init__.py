@@ -97,9 +97,9 @@ SGLANG_READS = {
 # block, its per-step bias, sample and token sync, and the noise counter's advance); and
 # the partial kernel whose Philox draw and selection keys the chain reproduces
 SGLANG_MIRRORS = {
-    "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy": (
-        "c4c795cadf9d1e69"
-    ),
+    # SGLang's verify ids handoff adds a keyword this sampler's factory does not take
+    # (no takes_verify_ids): the same call for this sampler
+    "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy": "50ef4aea5a520dd2",
     "srt/speculative/dspark_components/dspark_draft_sampler.py:"
     "DsparkDraftSampler._markov_block": "043aea5cbc7f483a",
     "srt/models/dspark.py:DSparkDraftMixin.compute_base_logits": "151cd4b4e14a868b",
@@ -116,6 +116,14 @@ SGLANG_MIRRORS = {
     ),
     "kernels/ops/speculative/dspark/markov_sample.py:_markov_sample_partial_kernel": (
         "f737cbcf38bd8cd2"
+    ),
+}
+# The handoff is SGLang's DSpark binding addition; an SGLang before it keeps the
+# mirrored function as it was.
+SGLANG_REQUIRES = {
+    "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy": (
+        "sglang#TBD-BDSpark",
+        ("c4c795cadf9d1e69",),
     ),
 }
 
