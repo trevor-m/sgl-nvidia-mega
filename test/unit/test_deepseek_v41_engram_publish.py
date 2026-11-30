@@ -33,8 +33,9 @@ def _built(prefetch):
 
 def test_built_only_with_the_exchange():
     assert _built(None)["engram_publish"] is False
-    assert _built(SimpleNamespace(exchange=None))["engram_publish"] is False
-    built = _built(SimpleNamespace(exchange=object()))
+    # whole: the prefetch multiplies every WKV column (no engram_split_wkv)
+    assert _built(SimpleNamespace(exchange=None, whole=True))["engram_publish"] is False
+    built = _built(SimpleNamespace(exchange=object(), whole=True))
     assert built["engram_publish"] is True and built["engram"] is True
 
 
