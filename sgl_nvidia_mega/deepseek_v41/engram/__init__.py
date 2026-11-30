@@ -69,7 +69,11 @@ def build(model, ctx, group):
         bound = Bound(None, "stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     else:
         publish = "engram_publish" in runtime.SLOTS
-        split_wkv = "engram_split_wkv" in runtime.SLOTS
+        # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS)
+        split_wkv = runtime.default_takes(
+            "engram_split_wkv",
+            model.model.layers[model.model.start_layer].self_attn.n_local_heads,
+        )
         bound = Bound(
             *prefetch.build(
                 model,
