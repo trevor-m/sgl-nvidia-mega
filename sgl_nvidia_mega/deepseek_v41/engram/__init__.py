@@ -69,11 +69,9 @@ def build(model, ctx, group):
         bound = Bound(None, "stock (SGLANG_NVIDIA_MEGAKERNEL_SLOTS)")
     else:
         publish = "engram_publish" in runtime.SLOTS
-        # a default start takes it at attention TP8 only (TP8_DEFAULT_SLOTS)
-        split_wkv = runtime.default_takes(
-            "engram_split_wkv",
-            model.model.layers[model.model.start_layer].self_attn.n_local_heads,
-        )
+        heads = model.model.layers[model.model.start_layer].self_attn.n_local_heads
+        # a default start takes these at attention TP8 only (TP8_DEFAULT_SLOTS)
+        split_wkv = runtime.default_takes("engram_split_wkv", heads)
         bound = Bound(
             *prefetch.build(
                 model,
@@ -81,7 +79,7 @@ def build(model, ctx, group):
                 group,
                 publish=publish,
                 split_wkv=split_wkv,
-                tail="engram_tail" in runtime.SLOTS,
+                tail=runtime.default_takes("engram_tail", heads),
             )
         )
     if "prologue_fork" in runtime.SLOTS and model.model.engram_hasher is not None:
