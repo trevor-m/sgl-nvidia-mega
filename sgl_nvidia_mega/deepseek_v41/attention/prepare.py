@@ -130,6 +130,8 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     if plugin_index is not None:
         req, pos = indexer.request_rows(view, fb, x.shape[0])
         pos = indexer.positions_for(pos, positions)
+        # INDEX_Q_EARLY_TRIGGER: the pack releases the fused consumer at its entry
+        early = plugin_index.query_early(attn, view, x.shape[0])
         if first:
             # the index chain stays on this stream (PDL launches overlap each hop); wq_b
             # moves to the second stream, off it. Each hop reads after its PDL wait.
@@ -139,7 +141,7 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
             quant_ready = current.record_event()
             current.wait_stream(stream_query)  # the head weights
             index_q = plugin_index.pack(
-                attn, index_raw, head_weights, pos, weights_bf16
+                attn, index_raw, head_weights, pos, weights_bf16, early
             )
             stream_query.wait_event(quant_ready)
             with torch.cuda.stream(stream_query):
@@ -149,10 +151,10 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
             stream_query.wait_stream(current)
             with torch.cuda.stream(stream_query):
                 index_q = plugin_index.query(
-                    attn, q_for_wqb, head_weights, pos, weights_bf16
+                    attn, q_for_wqb, head_weights, pos, weights_bf16, early
                 )
         for t in index_q:
-            if t is not None:
+            if isinstance(t, torch.Tensor):
                 t.record_stream(stream_sources)
     if attn.indexer is not None:
         stream_sources.wait_stream(current)
