@@ -54,7 +54,6 @@ logger = logging.getLogger(__name__)
 
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "f9c668c8a8ee06ea",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "bd3473c28c897657",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "166569a3d8250c7f",
@@ -207,6 +206,7 @@ class DSparkRuntime:
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
             deferred_draft_kv=self._deferred_draft_kv,
+            vocab_size=self.model_runner.model_config.vocab_size,
             commit_ctx=CommitContext(
                 draft_model=self.draft_model,
                 block_pos_offsets=self._block_pos_offsets,
@@ -816,7 +816,11 @@ SGLANG_READS = {
         "pp_size",
         "speculative_use_block_verification",
     ),
-    "srt/configs/model_config.py": ("uses_compressed_kv_attention", "hf_config"),
+    "srt/configs/model_config.py": (
+        "uses_compressed_kv_attention",
+        "hf_config",
+        "vocab_size",
+    ),
     "srt/environ.py": (
         "SGLANG_DSPARK_SIMULATE_FOLD",
         "SGLANG_SIMULATE_ACC_GREEDY",
