@@ -38,6 +38,7 @@ from sgl_nvidia_mega.deepseek_v41.dspark.early_verify_metadata import (
 from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
     DraftGraphRunner,
     RoundGate,
+    StepInputSlots,
     TargetGraphRunner,
     bind,
 )
@@ -129,6 +130,7 @@ class DSparkRuntime:
         self._declines = set()
         # Open while this runtime's round runs; its graphs replay only then.
         self._gate = RoundGate()
+        self._step_inputs = StepInputSlots()
         self._capture_bs = tuple(sorted(get_exec().graph.cuda_graph_config.decode.bs))
         parallel = get_parallel()
         self._build_refusal = (
@@ -241,6 +243,7 @@ class DSparkRuntime:
             gate=self._gate,
             built=draft_built,
             deferred=self._deferred_draft_kv,
+            step_inputs=self._step_inputs,
         )
 
     def _unserved(self, batch) -> str:
@@ -407,6 +410,8 @@ class DSparkRuntime:
             relay_output_tokens=bonus_relay,
             draft_slots=draft_slots,
         )
+        # the draft replay's load takes it (DraftGraphRunner._take_staged_inputs)
+        self._step_inputs.written = draft_slots is not None
         if draft_slots is not None:
             self.num_draft_slot_steps += 1
             if self.num_draft_slot_steps == 1:
