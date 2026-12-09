@@ -37,8 +37,9 @@ class HopA:
 
     @property
     def tp8_cluster_tuned(self) -> bool:
-        """Slot hop_tp8_cluster built: TP8-tuned consumer clusters compiled on the mailbox."""
-        return bool(self._runner.hop is not None and self._runner.hop.tp8_cluster_tuned)
+        """Slot hop_tp8_cluster built: TP8-tuned consumer clusters compiled on the mailbox
+        (an sm103 hop's attribute; sm107's hop has no such build)."""
+        return bool(getattr(self._runner.hop, "tp8_cluster_tuned", False))
 
     def published(self, partial: torch.Tensor) -> bool:
         return self._runner.hop._published is partial
