@@ -70,7 +70,6 @@ SGLANG_READS = {
         "init_expert_location",
         "ep_dispatch_algorithm",
         "ep_join_mode",
-        "disaggregation_mode",
     ),
     "srt/environ.py": ("SGLANG_SHARED_EXPERT_TP1",),
 }
@@ -183,19 +182,6 @@ def engram_reasons(cfg) -> list[str]:
     return [
         f"engram_config placement {placement!r}, replication {replication!r}: the "
         f"Engram prefetch reads the per-rank host tables; pass {ENGRAM_CONFIG}"
-    ]
-
-
-def pd_reasons(cfg) -> list[str]:
-    """PD disaggregation is served at the decode role: the KV arrives through the
-    transfer backend into pool slots before a request's first verify step, outside
-    the covered step. The prefill role runs no covered step."""
-    mode = getattr(cfg, "disaggregation_mode", None) or "null"
-    if mode in ("null", "decode"):
-        return []
-    return [
-        f"PD disaggregation ({mode} role): DeepSeek-V4.1 serves the decode role; run "
-        "the prefill server without --enable-nvidia-megakernel"
     ]
 
 
@@ -369,7 +355,6 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 
     reasons = (
         topology_reasons(cfg)
-        + pd_reasons(cfg)
         + engram_reasons(cfg)
         + toolchain_reasons()
         + runtime.slot_reasons()
@@ -406,7 +391,7 @@ SPEC = MegakernelSpec(
             Feature.SPECULATIVE_DECODING,
             Feature.MULTI_NODE_TP,
             Feature.EXPERT_PARALLEL,
-            # the decode role of a PD-disaggregated deployment (pd_reasons)
+            # the decode role of a PD-disaggregated deployment
             Feature.PD_DISAGGREGATION,
         }
     ),
