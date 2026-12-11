@@ -73,16 +73,17 @@ def build(model, ctx, group):
         # a default start takes engram_split_wkv at attention TP8 only
         # (RUBIN_ATTN_TP8_SLOTS), and engram_tail with it
         split_wkv = runtime.default_takes("engram_split_wkv", heads)
-        bound = Bound(
-            *prefetch.build(
-                model,
-                ctx,
-                group,
-                publish=publish,
-                split_wkv=split_wkv,
-                tail=runtime.default_takes("engram_tail", heads),
-            )
+        built, why = prefetch.build(
+            model,
+            ctx,
+            group,
+            publish=publish,
+            split_wkv=split_wkv,
+            tail=runtime.default_takes("engram_tail", heads),
         )
+        if built is not None:
+            built.split_wkv = split_wkv
+        bound = Bound(built, why)
     if "prologue_fork" in runtime.SLOTS and model.model.engram_hasher is not None:
         stream = bound.prefetch.stream if bound.prefetch else torch.cuda.Stream()
         bound = bound._replace(stream=stream)
