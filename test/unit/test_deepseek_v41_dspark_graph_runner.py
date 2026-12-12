@@ -3,7 +3,9 @@
 """CPU coverage of the two graph runners: the round gate, the target's captured
 metadata and staged inputs, the draft's head hooks, and a recapture."""
 
+import ast
 import gc
+import inspect
 import weakref
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -14,9 +16,11 @@ import torch
 # sgl-project/sglang#54361 adds it, with the runner seams these tests drive.
 pytest.importorskip("sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding")
 
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
+from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 
 from sgl_nvidia_mega.deepseek_v41.dspark import graph_runner
 from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
@@ -531,3 +535,67 @@ def test_a_recapture_drops_what_the_previous_runner_left_in_the_stores(monkeypat
         assert all(ref() is not None for ref in refs[-1])
         assert list(epi.static_io) == list(region._graphs) == [generation]
         assert region._warmed_up == {generation}
+
+
+# ---- SGLang's glue graph on the builder
+
+# The attributes SGLang's MetadataGlueGraph reads or calls on each leaf backend. The
+# builder stands in for the attention backend there, so the contract test, which
+# checks only the names this package reads, cannot see them.
+GLUE_LEAF_ATTRS = {
+    "attn_backend_list",
+    "forward_metadata",
+    "init_forward_metadata_out_graph",
+    "requires_eager_metadata",
+    "requires_eager_metadata_for",
+}
+
+
+def _glue_leaf_attrs():
+    """The attributes MetadataGlueGraph's source reads on its backends."""
+    tree = ast.parse(inspect.getsource(MetadataGlueGraph))
+    return {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in ("attn_backend", "backend", "b")
+    }
+
+
+def _builder():
+    backend = NS(forward_metadata=None)
+    backend.init_forward_metadata_out_graph = lambda fb: setattr(
+        backend, "forward_metadata", Snapshot()
+    )
+    return graph_runner._MetadataBuilder(NS(attn_backend=backend, _stages_early=False))
+
+
+def test_the_builder_answers_everything_the_glue_asks_its_backends():
+    derived = _glue_leaf_attrs()
+    # A rename in SGLang's source must fail here, not shrink the derived list.
+    assert GLUE_LEAF_ATTRS <= derived
+    builder = _builder()
+    missing = sorted(a for a in derived if not hasattr(builder, a))
+    assert not missing, f"the DSpark builder lacks {missing}"
+
+
+@pytest.mark.parametrize("mode", list(ForwardMode), ids=lambda m: m.name)
+def test_the_builder_never_asks_for_eager_metadata(mode):
+    builder = _builder()
+    assert builder.requires_eager_metadata_for(mode) is False
+    assert MetadataGlueGraph._leaves(builder) == [builder]
+
+
+@pytest.mark.parametrize(
+    "mode", [ForwardMode.TARGET_VERIFY, ForwardMode.DECODE], ids=lambda m: m.name
+)
+def test_sglangs_glue_warms_up_on_the_builder(mode):
+    """The real glue, up to its capture: the builder keeps every replay key on the
+    glue path, and its prep runs the backend's."""
+    glue, builder = MetadataGlueGraph("cpu"), _builder()
+    for _ in range(MetadataGlueGraph.NUM_WARMUP):
+        glue.run(builder, NS(forward_mode=mode), KEY)
+        assert isinstance(builder.forward_metadata, Snapshot)
+    assert not glue.disabled and glue.eager == 0
+    assert glue._states[KEY]["warmups"] == MetadataGlueGraph.NUM_WARMUP

@@ -163,6 +163,11 @@ class _MetadataBuilder:
     attn_backend_list = None
     requires_eager_metadata = False
 
+    def requires_eager_metadata_for(self, forward_mode) -> bool:
+        # The glue graph asks each backend per forward mode; this prep never needs
+        # host work on a replay, whatever the mode.
+        return self.requires_eager_metadata
+
     def __init__(self, runner):
         self._runner = runner
         self.forward_metadata = None
@@ -523,6 +528,7 @@ SGLANG_READS = {
     "srt/layers/attention/base_attn_backend.py": (
         "attn_backend_list",
         "requires_eager_metadata",
+        "requires_eager_metadata_for",
     ),
     "srt/layers/attention/deepseek_v4_backend.py": (
         "DeepseekV4AttnBackend",
