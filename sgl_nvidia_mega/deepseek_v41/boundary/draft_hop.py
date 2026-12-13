@@ -93,7 +93,6 @@ def build(
     hop_b_start_trigger: bool = False,
     publish_trigger_max_rows: int = 0,
     mbarrier_exchange: bool = False,
-    tp8_cluster_tuning: bool = False,
 ) -> tuple[Optional[DraftHop], str]:
     """(the hop, "") or (None, why not). Collective over the TP group at TP8: a
     failure on any rank raises on every rank."""
@@ -127,7 +126,6 @@ def build(
             hop_b_start_trigger=hop_b_start_trigger,
             publish_trigger_max_rows=publish_trigger_max_rows,
             mbarrier_exchange=mbarrier_exchange,
-            tp8_cluster_tuning=tp8_cluster_tuning,
         )
     except Exception as e:  # gathered, then raised on every rank
         error = f"{type(e).__name__}: {e}"
@@ -153,7 +151,6 @@ def _mailbox(
     hop_b_start_trigger: bool = False,
     publish_trigger_max_rows: int = 0,
     mbarrier_exchange: bool = False,
-    tp8_cluster_tuning: bool = False,
 ):
     all_reduce_mhc = arch.kernels("all_reduce_mhc")
 
@@ -174,6 +171,4 @@ def _mailbox(
         publish_trigger_max_rows=publish_trigger_max_rows,
         mbarrier_exchange=mbarrier_exchange,
         final_collapse=final_collapse,
-        # an option of the sm103 consumer only (slot hop_tp8_cluster)
-        **({"tp8_cluster_tuning": True} if tp8_cluster_tuning else {}),
     )

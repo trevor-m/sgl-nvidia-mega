@@ -354,7 +354,7 @@ class AttentionStep:
                         tiles,
                         fused=fused,
                         fp8_weight=self.wo_a_fp8_weight,
-                        rope=core_lean_kernel.identity_rope(rows, o.device),
+                        **chain.core_lean_wo_a_rope(rows, o.device),
                     ),
                     publish,
                 )

@@ -35,12 +35,6 @@ class HopA:
         """Slot wo_b_publish_split built: wo_b at 1-8 rows on muLLM's split-K kernel."""
         return self._runner.split is not None
 
-    @property
-    def tp8_cluster_tuned(self) -> bool:
-        """Slot hop_tp8_cluster built: TP8-tuned consumer clusters compiled on the mailbox
-        (an sm103 hop's attribute; sm107's hop has no such build)."""
-        return bool(getattr(self._runner.hop, "tp8_cluster_tuned", False))
-
     def published(self, partial: torch.Tensor) -> bool:
         return self._runner.hop._published is partial
 
@@ -77,7 +71,6 @@ def build(
     hop_b_quad_trigger: bool = False,
     mbarrier_exchange: bool = False,
     final_collapse: bool = False,
-    tp8_cluster_tuning: bool = False,
     wo_b_split: bool = False,
     hop_a_start_trigger: bool = False,
     seam: bool = False,
@@ -100,10 +93,6 @@ def build(
         logger.info("NVIDIA megakernel: slot hop_a_start_trigger declines (sm107 only)")
         hop_a_start_trigger = False
     seam = seam and arch.directory() == "sm107"
-    # hop_tp8_cluster is sm103's runner's: elsewhere it declines
-    if tp8_cluster_tuning and arch.directory() != "sm103":
-        logger.info("NVIDIA megakernel: slot hop_tp8_cluster declines (sm103 only)")
-        tp8_cluster_tuning = False
     Runner = arch.kernel_module("runner").Runner
     SplitPublisher = arch.kernel_module("runner").SplitPublisher
 
@@ -142,7 +131,6 @@ def build(
             ),
             mbarrier_exchange=mbarrier_exchange,
             final_collapse=hop_b and final_collapse,
-            **({"tp8_cluster_tuning": True} if tp8_cluster_tuning else {}),
             **({"hop_a_start_trigger": True} if hop_a_start_trigger else {}),
             # slot moe_seam (sm107 only): the seam finalize on each mailbox
             **({"seam": True} if hop_b and seam else {}),

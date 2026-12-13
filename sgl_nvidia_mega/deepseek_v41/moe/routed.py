@@ -92,7 +92,7 @@ SGLANG_READS = {
 class _GateTopK(msgspec.Struct):
     """The router's logits and routing inputs, for gate_topk.cu inside the routed call."""
 
-    router_logits: torch.Tensor
+    router_logits: torch.Tensor | None
     bias: torch.Tensor
     scale: float
     num_valid: object  # a 1-element int32 tensor, or None when every row is valid
@@ -174,6 +174,34 @@ class MoeSlot:
             router_logits, self.bias, self.scale, num_token_non_padded, alt, eps
         )
 
+    def select_2stage(
+        self,
+        input_ids_global: torch.Tensor | None,
+        num_token_non_padded: torch.Tensor | None,
+        use_vision_topk: bool,
+    ) -> _GateTopK:
+        alt, eps = None, 0.0
+        if use_vision_topk:
+            alt = (
+                self.mlp.gate.e_score_correction_bias_vl,
+                input_ids_global,
+                int(self.mlp.config.image_token_id),
+            )
+            eps = self.eps
+        return _GateTopK(None, self.bias, self.scale, num_token_non_padded, alt, eps)
+
+    def router_2stage_quant(
+        self, x: torch.Tensor, input_ids_global, use_vision_topk: bool
+    ) -> bool:
+        """Slot router_2stage_quant serves this call: fused 2-stage PDL router+quant+route."""
+        return (
+            self.gemm.router_2stage_spec is not None
+            and self.fixed is None
+            and self.router is not None
+            and self.router.serves(x)
+            and self.quant_in_gate(x, input_ids_global, use_vision_topk)
+        )
+
     def early_router(self, x: torch.Tensor, input_ids_global, use_vision_topk: bool):
         """Slot gate_route_early serves this call: the layer's early router (else None),
         only where the one-launch top-k + route (gate_route) follows it, which reads the
@@ -252,10 +280,12 @@ class MoeSlot:
         pre_quant_input,
         quant_in_gate=False,
         early=False,
+        router_2stage=False,
     ):
         """``quant_in_gate`` (``quant_in_gate``'s answer, no ``pre_quant_input``): the
         top-k launch writes the routed input's MXFP8 (slot gate_route_quant); ``early``:
-        the early router (``early_router``) launched the logits (slot gate_route_early)."""
+        the early router (``early_router``) launched the logits (slot gate_route_early);
+        ``router_2stage``: fused 2-stage PDL router+quant+route (slot router_2stage_quant)."""
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
         )
@@ -298,19 +328,31 @@ class MoeSlot:
             )
             persistent = self.ids_out is not None
         elif isinstance(topk_output, _GateTopK):
-            rows, weights, permuted, ids = self.gemm.gate_topk_and_gemms(
-                x_q,
-                x_s,
-                topk_output.router_logits,
-                topk_output.bias,
-                topk_output.scale,
-                topk_output.num_valid,
-                alt=topk_output.alt,
-                renormalize_epsilon=topk_output.eps,
-                **({"ids_out": self.ids_out} if self.ids_out is not None else {}),
-                **({"x": x} if quant_in_gate else {}),
-                early=early,
-            )
+            if router_2stage:
+                rows, weights, permuted, ids = self.gemm.router_2stage_quant_and_gemms(
+                    x,
+                    self.router,
+                    topk_output.bias,
+                    topk_output.scale,
+                    topk_output.num_valid,
+                    alt=topk_output.alt,
+                    renormalize_epsilon=topk_output.eps,
+                    **({"ids_out": self.ids_out} if self.ids_out is not None else {}),
+                )
+            else:
+                rows, weights, permuted, ids = self.gemm.gate_topk_and_gemms(
+                    x_q,
+                    x_s,
+                    topk_output.router_logits,
+                    topk_output.bias,
+                    topk_output.scale,
+                    topk_output.num_valid,
+                    alt=topk_output.alt,
+                    renormalize_epsilon=topk_output.eps,
+                    **({"ids_out": self.ids_out} if self.ids_out is not None else {}),
+                    **({"x": x} if quant_in_gate else {}),
+                    early=early,
+                )
             persistent = self.ids_out is not None
         else:
             ids, w = topk_output.topk_ids, topk_output.topk_weights
@@ -582,11 +624,18 @@ def build_layers(
     FRONT_VARIANTS), named by the slot that asks for it: True or "draft_moe_front" (the
     draft's build: the DSpark draft's router), "moe_front" (the target's: its router);
     False or "" for none."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, decode_heads, default_takes
+    from sgl_nvidia_mega.deepseek_v41.runtime import (
+        SLOTS,
+        decode_heads,
+        default_takes,
+        takes,
+    )
 
     gate_route = "gate_route" in SLOTS
     gate_route_quant = "gate_route_quant" in SLOTS
     gate_route_early = "gate_route_early" in SLOTS
+    # sm103's (SLOT_ARCHES): its router and route kernels have no sm107 build
+    router_2stage_quant = takes("router_2stage_quant")
     deal = "moe_balanced" in SLOTS
     persistent = default_takes("moe_persistent", decode_heads(layers))
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
@@ -642,7 +691,9 @@ def build_layers(
     except Exception as e:  # gathered, then the slot is off on every rank
         reason, slots = f"{type(e).__name__}: {e}", {}
     router_reason = (
-        _bind_router(slots) if gate_route_early and gate_route else "not requested"
+        _bind_router(slots, router_2stage=router_2stage_quant and gate_route_quant)
+        if gate_route_early and gate_route
+        else "not requested"
     )
     front_reason = (
         _bind_front(slots, "draft_moe_front" if front is True else front)
@@ -705,24 +756,57 @@ def _bind_front(slots: dict, name: str = "draft_moe_front") -> str:
     return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))
 
 
-def _bind_router(slots: dict) -> str:
+# the router bind's failures already warned about (each once)
+_ROUTER_BIND_WARNED: set = set()
+
+
+def _bind_router(slots: dict, *, router_2stage: bool = False) -> str:
     """Slot gate_route_early on each built layer whose router takes it (one early router
-    per gate weight); why some did not ("" when all did). Bitwise either way, so the
-    ranks need not agree."""
-    EarlyRouter = arch.kernel_module("moe.router_mma").EarlyRouter
-    gate_route_release = arch.kernel_module("moe.router_mma").gate_route_release
+    per gate weight); why some did not ("" when all did). With ``router_2stage``
+    (slot router_2stage_quant, sm103), also binds the fused 2-stage PDL
+    router+quant+route. Bitwise either way, so the ranks need not agree; a build that
+    raises leaves that layer on SGLang's router, with a warning (once per error)."""
+    router_mma = arch.kernel_module("moe.router_mma")
+    EarlyRouter = router_mma.EarlyRouter
+    gate_route_release = router_mma.gate_route_release
+    TILE_N = router_mma.TILE_N
+    HIDDEN = arch.kernel_module("moe.routed_expert_gemm").HIDDEN
 
     skipped = {}
+    release = gate_route_release()
     for i, slot in slots.items():
         if not slot.gate or slot.gemm.gate_route_kernel is None:
             skipped[i] = "no gate_route launch follows the router"
             continue
         try:
-            slot.router, why = EarlyRouter.build(slot.mlp.gate)
+            slot.router, why = EarlyRouter.build(
+                slot.mlp.gate,
+                # an option of sm103's router only (router_2stage_quant: SLOT_ARCHES)
+                **({"weight_evict_first": True} if router_2stage else {}),
+            )
             if slot.router is not None:
-                slot.gemm.bind_early_release(gate_route_release())
+                slot.gemm.bind_early_release(release)
+                cands = (slot.router.n // TILE_N) * slot.gemm.top_k
+                if (
+                    router_2stage
+                    and cands <= 32
+                    and slot.gemm.gate_route_quant_kernel is not None
+                    and slot.gemm.router_experts == slot.router.n
+                    and slot.router.k == HIDDEN
+                    and slot.router.weight.data_ptr() % 32 == 0
+                ):
+                    slot.gemm.bind_router_2stage(slot.router, release=release)
         except Exception as e:
             slot.router, why = None, f"{type(e).__name__}: {e}"
+            if why not in _ROUTER_BIND_WARNED:
+                _ROUTER_BIND_WARNED.add(why)
+                logger.warning(
+                    "NVIDIA megakernel: slot gate_route_early not bound on layer %d "
+                    "(SGLang's router serves it): %s",
+                    i,
+                    why,
+                    exc_info=True,
+                )
         if why:
             skipped[i] = why
     return "; ".join(f"layer {i}: {why}" for i, why in sorted(skipped.items()))

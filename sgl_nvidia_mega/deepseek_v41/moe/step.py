@@ -135,17 +135,24 @@ _FAST_GATE_SERVED: set = set()
 
 
 def _log_fast_gate(
-    rows: int, fused: bool = False, quant: bool = False, early: bool = False
+    rows: int,
+    fused: bool = False,
+    quant: bool = False,
+    early: bool = False,
+    router_2stage: bool = False,
 ) -> None:
-    if (rows, fused, quant, early) not in _FAST_GATE_SERVED:
-        _FAST_GATE_SERVED.add((rows, fused, quant, early))
+    if (rows, fused, quant, early, router_2stage) not in _FAST_GATE_SERVED:
+        _FAST_GATE_SERVED.add((rows, fused, quant, early, router_2stage))
         logger.info(
-            "NVIDIA megakernel: fast gate top-k serves %d rows%s%s%s",
+            "NVIDIA megakernel: fast gate top-k serves %d rows%s%s%s%s",
             rows,
             " with the route record in one launch (gate_route)" if fused else "",
             " and the routed input's MXFP8 quant (gate_route_quant)" if quant else "",
             " behind a router GEMM that releases it early (gate_route_early)"
-            if early
+            if early and not router_2stage
+            else "",
+            " fused into 2-stage PDL router+quant+route (router_2stage_quant)"
+            if router_2stage
             else "",
         )
 
@@ -294,9 +301,15 @@ def _dual_stream(
     )
 
     early = None
+    router_2stage = False
     if fast_gate:
         # slot gate_route_early: SGLang's router GEMM that releases the top-k early
         early = slot.early_router(x, input_ids_global, use_vision_topk)
+        router_2stage = (
+            quant_in_gate
+            and early is not None
+            and slot.router_2stage_quant(x, input_ids_global, use_vision_topk)
+        )
         _log_fast_gate(
             x.shape[0],
             slot.gemm.serves_gate_route(
@@ -304,6 +317,7 @@ def _dual_stream(
             ),
             quant_in_gate,
             early is not None,
+            router_2stage,
         )
         if (
             early is not None
@@ -315,6 +329,10 @@ def _dual_stream(
             _log_front(x.shape[0], slot.front_slot)
             topk_output = slot.select_front(
                 x, input_ids_global, num_token_non_padded, use_vision_topk
+            )
+        elif router_2stage:
+            topk_output = slot.select_2stage(
+                input_ids_global, num_token_non_padded, use_vision_topk
             )
         else:
             router_logits = early(x) if early is not None else mlp.gate(x, None)
@@ -363,6 +381,7 @@ def _dual_stream(
             routed_pre_quant,
             quant_in_gate=quant_in_gate,
             early=early is not None,
+            router_2stage=router_2stage,
         )
     elif deferred:
         routed = mlp.experts.forward_deferred_finalize(

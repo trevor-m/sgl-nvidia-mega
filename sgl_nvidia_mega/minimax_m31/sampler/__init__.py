@@ -100,8 +100,11 @@ SGLANG_MIRRORS = {
     # SGLang's verify ids handoff adds a keyword this sampler's factory does not take
     # (no takes_verify_ids): the same call for this sampler
     "srt/kernel_plugins/nvidia/dspark_binding.py:bind_dspark_draft_strategy": "50ef4aea5a520dd2",
+    # sgl-project/sglang#52593: the base logits run in the draft's resolved TP
+    # layout, a no-op context without attention DP or context parallelism, which
+    # the spec refuses
     "srt/speculative/dspark_components/dspark_draft_sampler.py:"
-    "DsparkDraftSampler._markov_block": "043aea5cbc7f483a",
+    "DsparkDraftSampler._markov_block": ("043aea5cbc7f483a", "547b47e00faa8479"),
     "srt/models/dspark.py:DSparkDraftMixin.compute_base_logits": "151cd4b4e14a868b",
     "srt/speculative/dspark_components/dspark_draft.py:draft_markov_block": (
         "c769d1e609a182fe",

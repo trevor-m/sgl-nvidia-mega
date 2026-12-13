@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import torch
 
+from sgl_nvidia_mega.deepseek_v41 import arch
 from sgl_nvidia_mega.deepseek_v41.attention import attnE, indexer, ops
 
 
@@ -67,21 +68,60 @@ def multi_stream(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     return q
 
 
+def compressor_leads() -> bool:
+    """The low-ratio prepare's sm103 (GB300) order: the compressor launches ahead of the
+    index head weights and the fused wqkv_a, the window KV store ahead of the top-k,
+    and, when the index query runs first (slot attn_index_q_first), the top-k stays on
+    the compressor's stream (with a compressor) or this stream (without one) in place of
+    the sources stream. sm107 keeps the order its attention TP8 decode was measured
+    with: the compressor after wqkv_a, the top-k on the sources stream ahead of the
+    store."""
+    return arch.directory() == "sm103"
+
+
 def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     current = torch.cuda.current_stream()
     stream_kv = attn.alt_streams[0]
     stream_sources = attn.alt_streams[-1]
     x_linear = x_quant if x_quant is not None else x
+    leads = compressor_leads()
     # slot attn_compressor_priority: the compressor on the plugin's high-priority stream,
     # so its CTAs are dispatched ahead of the query chain's (captured as node priority);
     # the indexer (which reads its index keys) joins it on the sources stream
     stream_compressor = stream_sources
-    if attn.compressor is not None:
-        stream_compressor = getattr(q_ops, "compressor_stream", None) or stream_sources
-        stream_compressor.wait_stream(current)
     # slot attn_indexer: the index head weights read only x, so the second stream forks
     # here; the index query joins it once q_lora is quantized
     plugin_index = _plugin_index(attn, q_ops, x, fb, view)
+    # slot attn_index_q_first: the index query's wq_b ahead of wq_b on this stream, so
+    # it never waits for the SMs wq_b and the attention hold
+    first = plugin_index is not None and getattr(q_ops, "index_q_first", False)
+
+    def compress():
+        with torch.cuda.stream(stream_compressor):
+            # slot attn_compressor_fast (sm103): SGLang's sources call takes its ops
+            fast_compressor = getattr(q_ops, "compressor", None)
+            kw = (
+                {"compressor_ops": fast_compressor}
+                if fast_compressor is not None
+                else {}
+            )
+            view.low_ratio_sources(
+                layer=attn,
+                x=x,
+                q_lora=None,
+                positions=positions,
+                forward_batch=fb,
+                run_indexer=False,
+                **kw,
+            )
+        if not (leads and first) and stream_compressor is not stream_sources:
+            stream_sources.wait_stream(stream_compressor)
+
+    if attn.compressor is not None:
+        stream_compressor = getattr(q_ops, "compressor_stream", None) or stream_sources
+        stream_compressor.wait_stream(current)
+        if leads:
+            compress()
     weights_bf16 = None
     if plugin_index is not None:
         stream_query = attn.alt_streams[1]
@@ -93,22 +133,9 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
     qkv_a = None
     if attn.fuse_wqa_wkv:
         qkv_a = q_ops.qkv_a(attn, x_linear)
-    if attn.compressor is not None:
-        with torch.cuda.stream(stream_compressor):
-            view.low_ratio_sources(
-                layer=attn,
-                x=x,
-                q_lora=None,
-                positions=positions,
-                forward_batch=fb,
-                run_indexer=False,
-            )
-        if stream_compressor is not stream_sources:
-            stream_sources.wait_stream(stream_compressor)
+    if attn.compressor is not None and not leads:
+        compress()
     stream_kv.wait_stream(current)
-    # slot attn_index_q_first: the index query's wq_b ahead of wq_b on this stream, so
-    # it never waits for the SMs wq_b and the attention hold
-    first = plugin_index is not None and getattr(q_ops, "index_q_first", False)
     index_wq_b = attn.indexer.wq_b if first else None
     # slot attn_q_norm_gemm: only where no indexer reads q_lora (fused into the index
     # query's wq_b instead, the norm delays the index chain: slower per step)
@@ -126,6 +153,15 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
         q_lora, q_for_wqb = q_ops.compute_q_a(attn, x_linear, qkv_a, defer=True)
     else:
         q_lora, q_for_wqb = q_ops.compute_q_a(attn, x_linear, qkv_a)
+    # the top-k's stream (compressor_leads): with the index query first on sm103, the
+    # compressor's stream (high priority, the index-K store's stream: no
+    # compressor->sources event bubble) or, without a compressor, this stream (no
+    # current->sources->current bubbles; PDL index_q -> reindex_select -> core_lean);
+    # the sources stream otherwise
+    if leads and first:
+        stream_indexer = stream_compressor if attn.compressor is not None else current
+    else:
+        stream_indexer = stream_sources
     # the index query on the second stream, beside the query chain
     if plugin_index is not None:
         req, pos = indexer.request_rows(view, fb, x.shape[0])
@@ -153,11 +189,12 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
                 index_q = plugin_index.query(
                     attn, q_for_wqb, head_weights, pos, weights_bf16, early
                 )
-        for t in index_q:
-            if isinstance(t, torch.Tensor):
-                t.record_stream(stream_sources)
-    if attn.indexer is not None:
-        stream_sources.wait_stream(current)
+        if stream_indexer is not current:
+            for t in index_q:
+                if isinstance(t, torch.Tensor):
+                    t.record_stream(stream_indexer)
+    if attn.indexer is not None and stream_indexer is not current:
+        stream_indexer.wait_stream(current)
     if not first:
         q = q_ops.compute_q_b(attn, q_for_wqb, positions, q_out)
 
@@ -171,28 +208,41 @@ def low_ratio(attn, x, positions, fb, view, q_out, x_quant, q_ops=ops):
             run_compressor=False,
         )
 
-    if attn.indexer is not None:
+    def topk():
+        if stream_indexer is current:
+            plugin_index.topk(attn, index_q, req, view)
+            if plugin_index.check:
+                plugin_index.compare(attn, view, sglang_index)
+            return
         # forked above, right after q_lora; recorded here, after the query chain
-        with torch.cuda.stream(stream_sources):
+        with torch.cuda.stream(stream_indexer):
             if plugin_index is None:
                 sglang_index()
             else:
                 if not first:
-                    stream_sources.wait_stream(stream_query)
+                    stream_indexer.wait_stream(stream_query)
                 plugin_index.topk(attn, index_q, req, view)
                 if plugin_index.check:
                     plugin_index.compare(attn, view, sglang_index)
+
+    if attn.indexer is not None and not leads:
+        topk()
     with torch.cuda.stream(stream_kv):
         if stored is None:
             q_ops.kv_to_cache(attn, x_linear, positions, fb, view, qkv_a)
         attnE.after_kv_store(attn, x.shape[0], fb, view)
+    if attn.indexer is not None and leads:
+        topk()
     if attn.compressor is not None or attn.indexer is not None:
         # after the compressor (its stream joined above) and the top-k
         with torch.cuda.stream(stream_sources):
             attnE.after_sources(attn, x.shape[0], fb, view)
     current.wait_stream(stream_kv)
     if attn.compressor is not None or attn.indexer is not None:
-        current.wait_stream(stream_sources)
+        if stream_indexer is not current:
+            current.wait_stream(stream_indexer)
+        elif attn.compressor is not None:
+            current.wait_stream(stream_compressor)
     if plugin_index is not None:
         current.wait_stream(stream_query)
     return q

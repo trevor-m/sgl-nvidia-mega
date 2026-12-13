@@ -90,11 +90,13 @@ SGLANG_READS = {
     "srt/models/deepseek_v2.py": (
         "tp_size",
         "_shared_expert_tp1",
+        "num_fused_shared_experts",
         "MoEOutput",
         "routed",
         "shared",
         "shared_is_replicated",
     ),
+    "srt/layers/layernorm.py": ("weight", "variance_epsilon"),
     "srt/layers/quantization/mxfp8_input.py": ("Mxfp8SwizzledInput",),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (
         "gemm2_out",
@@ -130,8 +132,10 @@ class BoundaryState(msgspec.Struct):
     open: Optional[Open] = None
     # slot aux_mean_stats: the capture means issued on a stats stream, joined in final
     aux_done: list = []
-    # slot hop_final_collapse: the head's collapse, written by the last layer's hop B
+    # slot hop_final_collapse: the head's collapse (or folded final RMSNorm), written by
+    # the last layer's hop B
     final_collapse: Optional[torch.Tensor] = None
+    final_normed: bool = False
 
 
 class Boundaries:
@@ -153,6 +157,7 @@ class Boundaries:
         mhc_fusions: Optional[bool] = None,
         prenorm: bool = False,
         final_collapse: bool = False,
+        head_norm=None,
         draft_hop=None,
         seam: bool = False,
     ):
@@ -180,6 +185,7 @@ class Boundaries:
         # build once its attention is built; SGLang's DSparkAttention takes no MXFP8)
         self.draft_mxfp8 = frozenset()
         # slot hop_final_collapse: the last layer's hop B also writes the head's collapse
+        # (and folds the model's final RMSNorm when head_norm is a BF16 RMSNorm)
         self.final_collapse = final_collapse and self.hop_b
         # slot moe_seam: a seam GEMM2 output a post other than hop B reads is
         # re-armed after it (sm107/moe/persistent_pair.py); None without the slot
@@ -188,6 +194,16 @@ class Boundaries:
             self._seam = arch.kernel_module("moe.persistent_pair")
         elif seam:
             logger.info("NVIDIA megakernel: slot moe_seam declines (sm107 only)")
+        self._head_norm = final_norm_fold(head_norm)
+        if (
+            self.final_collapse
+            and head_norm is not None
+            and arch.directory() != "sm103"
+        ):
+            logger.info(
+                "NVIDIA megakernel: slot hop_final_collapse writes the head's collapse "
+                "only (the final RMSNorm fold is sm103's)"
+            )
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
@@ -446,6 +462,21 @@ class Boundaries:
             or can_fuse_all_reduce(rows, layer.hc_cfg.hidden)
         )
 
+    def uses_private_hop(self, layer, kind: str, rows: int) -> bool:
+        """Whether ``layer``'s ``kind`` post runs on a plugin-private collective
+        buffer (hop A / hop B / two-shot) rather than SGLang's TP all-reduce."""
+        if not _fusable(layer, kind, self._fuses(layer)):
+            return False
+        if _attention(kind):
+            return (
+                self.hop_a is not None and rows in self.hop_a.rows
+            ) or self._two_shot_fits(rows, layer, kind)
+        if layer.mlp._shared_expert_tp1 or layer.mlp.num_fused_shared_experts != 0:
+            return False
+        return (self.hop_b and rows in self.hop_a.hop_b_rows) or self._two_shot_fits(
+            rows, layer, kind
+        )
+
     def _draft_hop_fits(self, rows: int, layer, kind: str) -> bool:
         return (
             self.draft_hop is not None
@@ -628,15 +659,28 @@ class Boundaries:
             )
             and layer.layer_id == self._last_layer
         ):
-            self._log_served(
-                "hop B final collapse"
-                if hop is self.hop_a
-                else "draft hop final collapse",
-                rows,
-            )
-            updated, st.final_collapse = hop.finalize(
-                *args, pre, None, 0.0, rows=rows, collapse=True
-            )
+            head_norm = getattr(self, "_head_norm", None) if hop is self.hop_a else None
+            if head_norm is not None:
+                self._log_served("hop B final norm", rows)
+                updated, st.final_collapse = hop.finalize(
+                    *args,
+                    pre,
+                    head_norm.weight,
+                    head_norm.variance_epsilon,
+                    rows=rows,
+                )
+                st.final_normed = True
+            else:
+                self._log_served(
+                    "hop B final collapse"
+                    if hop is self.hop_a
+                    else "draft hop final collapse",
+                    rows,
+                )
+                updated, st.final_collapse = hop.finalize(
+                    *args, pre, None, 0.0, rows=rows, collapse=True
+                )
+                st.final_normed = False
             return mhc.HcState(updated, pre)
         if not self._next_quantizes(layer, nxt, rows, hop):
             updated, _ = hop.finalize(*args, None, None, 0.0, rows=rows)
@@ -703,6 +747,39 @@ class Boundaries:
         state = st.hc.with_residual(streams)
         state.input = _quantized(rows, values, scales)
         st.hc = state
+
+    def with_residual_quantized(
+        self,
+        st: BoundaryState,
+        streams: torch.Tensor,
+        normed: torch.Tensor,
+        q: torch.Tensor,
+        sf: torch.Tensor,
+    ) -> None:
+        """Replace the streams and stash the fused attention input (slot engram_gate_fuse)."""
+        st.hc = self._mhc.HcState(streams, st.hc.pre, _quantized(normed, q, sf))
+
+    def engram_input_norm(self, layer):
+        """(weight, eps) of ``layer``'s attention input norm when it takes swizzled
+        MXFP8 rows and fits the fused Engram collect+gate+norm kernel, else None."""
+        if not self._attn_mxfp8.get(layer.layer_id, False):
+            return None
+        norm = layer.input_layernorm
+        w = norm.weight
+        eps = norm.variance_epsilon
+        if w.dtype != torch.bfloat16 or not w.is_contiguous() or w.shape != (5120,):
+            return None
+        return w, float(eps)
+
+
+def final_norm_fold(head_norm):
+    """The model's final RMSNorm that slot hop_final_collapse folds into the last hop
+    B's consumer: a BF16 RMSNorm on sm103, whose hop ``finalize`` takes the norm. None
+    on sm107, where the slot writes the collapse alone and the head runs its RMSNorm
+    (``final_normed`` stays False)."""
+    if head_norm is None or head_norm.weight.dtype != torch.bfloat16:
+        return None
+    return head_norm if arch.directory() == "sm103" else None
 
 
 # SGLang's fused MoE post quantizes the next input up to one 128-row scale tile
